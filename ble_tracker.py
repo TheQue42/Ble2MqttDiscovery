@@ -54,6 +54,7 @@ Cfg = { "log_level" : 0 }  # Before config is read, so logPrint works
 SystemName = socket.gethostname().split('.')[0]
 MqttProps = mqtt.Properties(mqtt.PacketTypes.PUBLISH)
 ForceTraceBeacons = False
+TraceAllBeacons = False
 HaRunningState = "Unknown"
 
 def logPrint(level, *args, **kwargs):
@@ -354,7 +355,7 @@ def BleDeviceFound(device: BLEDevice, advData: AdvertisementData):
     Decode iBeacon, and update internal structures until publish.
 
     """
-    global Cfg, forceTraceBeacons
+    global Cfg, ForceTraceBeacons, TraceAllBeacons
 
     DeviceList = Cfg["uuids"]
     try:
@@ -368,11 +369,14 @@ def BleDeviceFound(device: BLEDevice, advData: AdvertisementData):
             DeviceList[uuidAsString]["rssi"] = advData.rssi
             myId = DeviceList[uuidAsString]["myId"]
             state = DeviceList[uuidAsString]["state"]
-            if forceTraceBeacons:
+            if ForceTraceBeacons:
                 #print(f'BBBeacon: {myId}, Rssi: {advData.rssi}')
                 logPrint(0, f'BEACON: {myId}, Rssi: {advData.rssi}, State: [{state}]')
             else:
                 logPrint(3, f'Beacon: {DeviceList[uuidAsString]["myId"]}, Rssi: {advData.rssi}')
+        elif TraceAllBeacons:
+            logPrint(0, f'BEACON: {uuidAsString}, Rssi: {advData.rssi}')
+
     except KeyError:
         # Apple company ID (0x004c) not found
         if advData.local_name is not None:
@@ -585,6 +589,7 @@ def createArgParser():
     cli.add_argument("-f", "--file", required=True, help="configuration file")
     cli.add_argument('--fixRetained', action=argparse.BooleanOptionalAction)
     cli.add_argument('--showBeacons',"-S", action=argparse.BooleanOptionalAction)
+    cli.add_argument('--showAllBeacons',"-A", action=argparse.BooleanOptionalAction)
     loggingDebug = cli.add_mutually_exclusive_group() # required=true if either cli-param is required
     loggingDebug.add_argument("--verbose", "-v", help="Increase verbosity", action='count', default=0)
     loggingDebug.add_argument("--quiet", "-q", help="Reduce verbosity", action='count', default=0)
@@ -636,12 +641,13 @@ async def startAsyncTasks():
 
 
 def main(argv = None):
-    global Cfg, mqttClient, forceTraceBeacons
+    global Cfg, mqttClient, ForceTraceBeacons
 
     cliArgs = createArgParser()
     args = cliArgs.parse_args()
 
-    forceTraceBeacons = args.showBeacons
+    ForceTraceBeacons = args.showBeacons
+    TraceAllBeacons = args.showAllBeacons
     configFile = readConfig(args.file)
 
     try:
