@@ -362,8 +362,9 @@ def BleDeviceFound(device: BLEDevice, advData: AdvertisementData):
         apple_data = advData.manufacturer_data[0x004C]
         ibeacon = ibeacon_format.parse(apple_data)
         uuid = UUID(bytes=bytes(ibeacon.uuid))
-        uuidAsString = str(uuid)
+        uuidAsString = str(uuid)   ## d6b919a5-7390-9073-9cef-f3dd82d09037
         now = datetime.now()
+        logPrint(5, f"BleFound   : {uuidAsString} Rssi: ({advData.rssi}) TraceAllBeacons: {TraceAllBeacons}") #{ibeacon} /
         if uuidAsString in DeviceList.keys() :
             DeviceList[uuidAsString]["last_seen"] = now
             DeviceList[uuidAsString]["rssi"] = advData.rssi
@@ -373,7 +374,7 @@ def BleDeviceFound(device: BLEDevice, advData: AdvertisementData):
                 #print(f'BBBeacon: {myId}, Rssi: {advData.rssi}')
                 logPrint(0, f'BEACON: {myId}, Rssi: {advData.rssi}, State: [{state}]')
             else:
-                logPrint(3, f'Beacon: {DeviceList[uuidAsString]["myId"]}, Rssi: {advData.rssi}')
+                logPrint(3, f'Beacon: {myId}, Rssi: {advData.rssi}, State: [{state}]')
         elif TraceAllBeacons:
             logPrint(0, f'BEACON: {uuidAsString}, Rssi: {advData.rssi}')
 
@@ -393,7 +394,7 @@ def BleDeviceFound(device: BLEDevice, advData: AdvertisementData):
     except Exception as e:
         print(f'BLE Scanner Exception: {e}')
         logPrint(0, f'BLE Scanner Exception: {e}')
-        sleep(1)
+        sleep(0.1)
 
 def mqtt_on_connect(client, userdata, flags, rc, properties):
     """
@@ -641,7 +642,7 @@ async def startAsyncTasks():
 
 
 def main(argv = None):
-    global Cfg, mqttClient, ForceTraceBeacons
+    global Cfg, mqttClient, ForceTraceBeacons, TraceAllBeacons
 
     cliArgs = createArgParser()
     args = cliArgs.parse_args()
@@ -665,7 +666,7 @@ def main(argv = None):
     tempConfig = dict(Cfg)
     tempConfig["mqtt_pass"] = "<>"
     logPrint(2, f"Running Configuration:\n {json.dumps(tempConfig, indent=2, default=str)}")
-
+    logPrint(2, f"{args}")
     logPrint(0, f'Continuing with LogLevel: {Cfg["log_level"]}, version {ScriptVersion}')
 
     atexit.register(timeToTerminate)
