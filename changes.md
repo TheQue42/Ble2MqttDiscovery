@@ -2,7 +2,8 @@
 
 All changes below were made in one review session. None of the code changes
 have been run yet: the machine they were written on has no Python
-interpreter. Test on one node before rolling out with `syncNodes.sh`.
+interpreter. Test on one node before rolling out with `syncNodes.sh` and
+`syncRestart.sh`.
 
 ## Ownership and handoff between nodes
 
@@ -222,17 +223,32 @@ password.
 
 ### `pass_env`
 One line, `MQTT_PASS=<password>`, the same password on all nodes. It lives in
-the repo folder on each node, mode `600`. `.gitignore` has `pass_env*`, so it
-is never committed and `git pull` / `git clean -fd` leave it alone.
+the repo folder, mode `600`. `.gitignore` has `pass_env*`, so it is never
+committed. `syncNodes.sh` copies it to the nodes along with the rest of the
+folder.
+
+## Logging under systemd (`logPrint`, `loggingToJournal`)
+When the output goes to the systemd journal, `logPrint` leaves out its own
+time and host-name prefix. The check compares `JOURNAL_STREAM` (set by
+systemd) with stderr, once at startup (`JournalLogging`). In a terminal, or
+with output piped or redirected, the prefix stays.
+
+**Why:** the journal already adds the time and host name to every line, so
+`journalctl -u BleTracker` showed them twice. The journal shows seconds by
+default: use `journalctl -u BleTracker -o short-precise` for microseconds.
 
 ## Deployment scripts
-- `updateToLatest.sh` (runs on a node): `git clean -fdx` changed to
-  `git clean -fd`. **Why:** `-x` also deletes ignored files, i.e. `pass_env`
-  and the `py3` virtualenv, which would take the node down.
-- `updateToLatest.sh` now also copies `ble_tracker.json` to
-  `/etc/ble_tracker.json` (with a `diff` first), before restarting.
-- `syncNodes.sh`: now runs `cd repos/Ble2MqttDiscovery && ./updateToLatest.sh`.
-  **Why:** it called `./updateToLatests.sh` (misspelled) from the home folder.
+Deployment is now done with rsync instead of `git pull` on the nodes:
+- `syncNodes.sh` (runs on your machine) copies the repo folder with
+  `rsync -av` to `repos/Ble2MqttDiscovery/` on the nodes, as root. `py3/` is
+  excluded; `pass_env` and `.git` are included. vimes is skipped when the
+  script runs on vimes itself.
+  - By default it is a dry run (`rsync -n`): it only shows what would change.
+    `./syncNodes.sh -force` really copies. Further arguments are passed to rsync.
+- `syncRestart.sh` (runs on a node, in the repo folder) installs
+  `BleTracker.service` and copies `ble_tracker.json` to
+  `/etc/ble_tracker.json`, then restarts the tracker and shows its status.
+  It replaces `updateToLatest.sh` (which ran `git clean` and `git pull`).
 - `venv.sh` no longer installs the obsolete `asyncio` package from PyPI.
 
 ## New settings (all optional)
@@ -244,15 +260,15 @@ is never committed and `git pull` / `git clean -fd` leave it alone.
 | `ca_cert` | empty | Empty means auto-detect the system CA bundle |
 
 ## Deployment notes
-1. Commit and push: each node pulls from the git remote.
-2. Put `pass_env` on every node first (`chmod 600`). The new config has no
-   password, so a node without `pass_env` is refused by the broker and
-   retries every 30 s.
-3. Check that the broker accepts the password in `pass_env`: vimes used to
-   have a different password from the other four nodes.
-4. A node that doesn't have `updateToLatest.sh` yet needs one `git pull` by
-   hand.
-5. After the update, check the log for "Using MQTT password from environment".
+1. Check that the broker accepts the password in `pass_env`: vimes used to
+   have a different password from the other four nodes. The new config has
+   no password, so with a wrong `pass_env` the broker refuses every node, and
+   they retry every 30 s.
+2. Run `./syncNodes.sh` to see what would be copied, then
+   `./syncNodes.sh -force` to copy.
+3. On each node: `cd repos/Ble2MqttDiscovery && ./syncRestart.sh`.
+4. Check the log for "Using MQTT password from environment":
+   `journalctl -u BleTracker -n 50`.
 
 ## Still open
 - Intervals use wall-clock time, so the daylight-saving change disturbs them
@@ -268,8 +284,9 @@ is never committed and `git pull` / `git clean -fd` leave it alone.
 - After a crash, restart (30 s) plus startup (~25 s) is close to the 60 s
   release wait.
 - The bad-JSON error message prints the whole config file.
-- `updateToLatest.sh` carries on after a failed `git pull` (no `set -e`).
-- `syncNodes.sh` only updates vimes when it is passed as an argument.
+- `syncNodes.sh` uses rsync without `--delete`, so files removed from the
+  repo stay on the nodes.
+- `syncRestart.sh` has no `#!` line and doesn't stop on errors (no `set -e`).
 - `venv.sh` doesn't pin versions; no `requirements.txt`.
 - Service: `After=network-online.target bluetooth.service`, probably doesn't
   need root.

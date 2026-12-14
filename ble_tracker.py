@@ -60,21 +60,44 @@ MqttConnected = threading.Event()  # Set by mqtt_on_connect on a successful CONN
 NeverTime = datetime(1970, 1, 1)
 ShutdownDone = False  # timeToTerminate() has run
 
+def loggingToJournal() -> bool:
+    """
+    True if our output goes to the systemd journal (running as a service).
+    systemd sets JOURNAL_STREAM="<device>:<inode>" for a service whose
+    stdout/stderr is connected to the journal. Compare it with stderr, as
+    systemd's documentation recommends, so an inherited variable with
+    redirected output doesn't count.
+    """
+    stream = os.environ.get("JOURNAL_STREAM")
+    if not stream:
+        return False
+    try:
+        st = os.fstat(sys.stderr.fileno())
+    except (OSError, ValueError):
+        return False
+    return stream == f"{st.st_dev}:{st.st_ino}"
+
+# The journal adds its own timestamp and host name to every line, so
+# logPrint() leaves out its prefix then.
+JournalLogging = loggingToJournal()
+
 def logPrint(level, *args, **kwargs):
     """Centralize log-output, until we get a real logging API"""
     global Cfg, LogLevel
 
     time = datetime.now().strftime("%R:%S.%f")
-    prefix = f'{time}:{SystemName.upper()} :'
+    prefix = (f'{time}:{SystemName.upper()} :',)
     LogLevel = Cfg["log_level"]
     if LogFileHandle is not None and level <= LogLevel:
-        print(prefix, *args, file=LogFileHandle, **kwargs)
+        print(*prefix, *args, file=LogFileHandle, **kwargs)
     else:
+        if JournalLogging:
+            prefix = ()
         #print("LogDebug:", *args, f"Lvl: {level}/{LogLevel}", flush=True, **kwargs) #file=sys.stderr
         if level <= LogLevel and level > 2:
-            print(prefix, *args, file=sys.stderr, flush=True, **kwargs)
+            print(*prefix, *args, file=sys.stderr, flush=True, **kwargs)
         elif level <= LogLevel:
-            print(prefix, *args, file=sys.stdout, flush=True, **kwargs)
+            print(*prefix, *args, file=sys.stdout, flush=True, **kwargs)
 
 
 def validateConfiguration():
