@@ -6,7 +6,10 @@ After=multi-user.target
 Type=simple
 #Restart=always
 Restart=on-failure
-ExecStart=/root/repos/Ble2MqttDiscovery/py3/bin/python3 -u /root/repos/Ble2MqttDiscovery/ble_tracker.py -f /etc/ble_tracker.json -v
+RestartSec=30
+# MQTT_PASS=..., overrides mqtt_pass in the config. "-": optional, start even if the file is missing.
+EnvironmentFile=-/root/repos/Ble2MqttDiscovery/pass_env
+ExecStart=/root/repos/Ble2MqttDiscovery/py3/bin/python3 -u /root/repos/Ble2MqttDiscovery/ble_tracker.py -f /etc/ble_tracker.json
 StandardOutput=journal
 
 [Install]

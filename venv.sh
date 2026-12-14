@@ -6,5 +6,5 @@ else
     source py3/bin/activate
 fi
 pip3 install -U pip 
-pip3 install -U bleak asyncio Construct paho-mqtt
+pip3 install -U bleak Construct paho-mqtt
 

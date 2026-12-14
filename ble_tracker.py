@@ -11,12 +11,12 @@ TQ-TODO: Check impact of using Message Expiry Interval?
 TQ-TODO: Republish/Subscribe to Config part?
 
 TQ_TODO: Log-level bugs, mismatch between CLI -v and .json config
-TQ_TODO: Fail on mqtt auth failure
 ###TQ-TODO: Disable MQTT-JustScan
 
 """
 
 import asyncio, json, signal, sys, argparse,socket
+import os, threading
 import ssl
 from pathlib import Path
 import paho.mqtt.client as mqtt
@@ -56,13 +56,16 @@ MqttProps = mqtt.Properties(mqtt.PacketTypes.PUBLISH)
 ForceTraceBeacons = False
 TraceAllBeacons = False
 HaRunningState = "Unknown"
+MqttConnected = threading.Event()  # Set by mqtt_on_connect on a successful CONNACK
+NeverTime = datetime(1970, 1, 1)
+ShutdownDone = False  # timeToTerminate() has run
 
 def logPrint(level, *args, **kwargs):
     """Centralize log-output, until we get a real logging API"""
     global Cfg, LogLevel
 
     time = datetime.now().strftime("%R:%S.%f")
-    prefix = f'{time} - {SystemName.upper()} :'
+    prefix = f'{time}:{SystemName.upper()} :'
     LogLevel = Cfg["log_level"]
     if LogFileHandle is not None and level <= LogLevel:
         print(prefix, *args, file=LogFileHandle, **kwargs)
@@ -82,13 +85,19 @@ def validateConfiguration():
         if param not in Cfg:
             logPrint(0,
             f"Missing config parameter: {param} in json configuration file")
-            logPrint(0, f"Dump: {json.dumps(Cfg)}")
+            logPrint(0, f"Dump: {json.dumps(Cfg | {'mqtt_pass': '<>'})}")
             return -1
 
     if not isinstance(Cfg["uuids"], dict):
         logPrint(0, f"Error: The key [uuids] must be a dict()!")
         logPrint(0, f'Example: {{ "uuid" {"name": "Friendly_Name"} }}')
         return -1
+
+    for devUuid, devItem in Cfg["uuids"].items():
+        if not isinstance(devItem, dict) or "name" not in devItem:
+            logPrint(0, f'Error: uuid [{devUuid}] has no "name"!')
+            logPrint(0, f'Example: {{ "uuid" {"name": "Friendly_Name"} }}')
+            return -1
 
     OptionalParams = {
         "log_level" : 0,
@@ -102,7 +111,9 @@ def validateConfiguration():
         "initialScanDelay" : 20,
         "bleScanningInterval" : 10,
         "reduceTimers" : 1,
-        "ca_cert": "/etc/ssl/certs/ca-certificates.crt"
+        "takeoverRssiMargin" : 3,   # dB stronger than the owner before we take over
+        "mqttConnectTimeout" : 15,  # seconds to wait for the first CONNACK
+        "ca_cert": "",  # Empty: auto-detect the system CA bundle, see createTlsContext()
     }
 
     for opt in OptionalParams:
@@ -115,9 +126,16 @@ def validateConfiguration():
     Cfg["BleTrackerSyncTopic"] = Cfg["BaseDevTrackTopic"] + "BleTracker/sync"
 
     Devices = Cfg["uuids"]  # Quick access
-    Cfg["awayTimeout"] = Cfg["publishInterval"] / Cfg["reduceTimers"]
+    Cfg["awayTimeout"] = Cfg["awayTimeout"] / Cfg["reduceTimers"]
     Cfg["publishInterval"] = Cfg["publishInterval"] / Cfg["reduceTimers"]
-    MqttProps.MessageExpiryInterval = int(Cfg["publishInterval"] * 3)
+    # Retained state/presence expire after 4x interval (240s). Away states are
+    # republished every 3x interval (~180-192s), so they never expire in between.
+    MqttProps.MessageExpiryInterval = int(Cfg["publishInterval"] * 4)
+    # The owner republishes /presence every publishInterval, but the loop only
+    # checks every 10s, so real gaps are publishInterval + ~10s. Only consider
+    # the owner gone after 2.5x the interval (150s by default).
+    Cfg["ownerStaleTimeout"] = Cfg["publishInterval"] * 2.5
+    return 0
 
 def readConfig(fileName: str) -> str:
 
@@ -141,15 +159,33 @@ def readConfig(fileName: str) -> str:
 
 def lastPublishTime(lastTime : datetime):
     """
-    Should ensure we dont publish too often.
-
-    ### TQ-TODO: Need to keep track of publish-time per device
-
+    Seconds since lastTime (a device's last_published), for log output.
     """
-    now = datetime.now()
-    secondsSinceLast = (now - lastTime).total_seconds()
-    lastTime = now
+    secondsSinceLast = (datetime.now() - lastTime).total_seconds()
     return round(secondsSinceLast)
+
+def seenRecently(devItem: dict, now: datetime) -> bool:
+    """True if this node has seen the device within awayTimeout."""
+    return now - devItem["last_seen"] <= timedelta(seconds=Cfg["awayTimeout"])
+
+def ownerSilentFor(devItem: dict, now: datetime) -> timedelta:
+    """
+    How long since we last heard the device's owner publish /presence.
+    Measured with OUR clock (receivedAt is set in mqtt_on_message), so it
+    doesn't depend on the nodes' clocks being in sync.
+    """
+    received = devItem["presence"].get("receivedAt")
+    if received is None:
+        return timedelta.max
+    return now - received
+
+def releaseOwner(devItem: dict):
+    """
+    Forget the current (remote) owner of a device, and make the next publish
+    round publish its state immediately.
+    """
+    devItem["presence"] = { "location" : None }
+    devItem["last_published"] = NeverTime
 
 async def PublishDeviceAvailability(forcePublish: bool = False):
     """
@@ -180,27 +216,36 @@ async def PublishDeviceAvailability(forcePublish: bool = False):
         currentOwner = devItem["presence"]["location"]
         takeOwnerShip = False
         if currentOwner != SystemName and currentOwner is not None:
+            silentFor = ownerSilentFor(devItem, now)
+            ownerSilent = silentFor > timedelta(seconds=Cfg["ownerStaleTimeout"])
 
-            if deviceAway :
+            if deviceAway and ownerSilent:
+                # The owner stopped publishing (crashed/hung) and we don't see
+                # the device either. Don't leave it "home" forever: release
+                # the owner and fall through to publish not_home below.
+                logPrint(0, f'IMPORTANT: [{devName}] owner [{currentOwner}] silent for {silentFor}, and we dont see it. Releasing ownership.')
+                releaseOwner(devItem)
+                last_published = devItem["last_published"]
+            elif deviceAway :
                 logPrint(3, f'[{devName}] managed by [{currentOwner}], and we havent seen it. Lets not touch.')
-                return
-
-            remoteRssi = devItem["presence"]["rssi"]
-            ourRssi = devItem["rssi"]
-            if remoteRssi < ourRssi:
-                logPrint(0, f'TAKING OWNERSHIP of [{devName}], Rssi: {ourRssi} > {remoteRssi}, Old Master: {currentOwner}')
-                takeOwnerShip = True
+                continue
             else:
-                #
-                # Its not "our" device, but has the owner updated the presence topic in a while?
-                #
-                lastUpdate = datetime.fromtimestamp(devItem["presence"]["lastUpdate"])
-                logPrint(2, f'[{devName}] @ {currentOwner}. Rssi:({remoteRssi}) Our:({ourRssi}) : Last_Update: [{lastUpdate}] ')
-                if ( now - lastUpdate ) > timedelta(seconds=minPublishInterval) :
-                    logPrint(0, f'IMPORTANT: Missing update: [{devName}] @ {currentOwner}, FORCING TakeOver')
+                remoteRssi = devItem["presence"]["rssi"]
+                ourRssi = devItem["rssi"]
+                # Require a margin, so RSSI noise doesn't make nodes steal the device back and forth.
+                if ourRssi - remoteRssi >= Cfg["takeoverRssiMargin"]:
+                    logPrint(0, f'TAKING OWNERSHIP of [{devName}], Rssi: {ourRssi} >= {remoteRssi} + {Cfg["takeoverRssiMargin"]}, Old Master: {currentOwner}')
                     takeOwnerShip = True
                 else:
-                    return
+                    #
+                    # Its not "our" device, but has the owner updated the presence topic in a while?
+                    #
+                    logPrint(2, f'[{devName}] @ {currentOwner}. Rssi:({remoteRssi}) Our:({ourRssi}) : Owner silent for: [{silentFor}] ')
+                    if ownerSilent:
+                        logPrint(0, f'IMPORTANT: Missing update: [{devName}] @ {currentOwner} silent for {silentFor}, FORCING TakeOver')
+                        takeOwnerShip = True
+                    else:
+                        continue
         elif currentOwner is None and not deviceAway:
             logPrint(0, f'TAKING OWNERSHIP of [{devName}], No Master.')
             takeOwnerShip = True
@@ -209,14 +254,28 @@ async def PublishDeviceAvailability(forcePublish: bool = False):
             logPrint(3, f'We already own: {devName}, @{partialPresence}: tDlt: {now - last_seen}')
 
         if deviceAway:
+            releasedAt = devItem.get("releasedAt")
+            if releasedAt is not None:
+                # Its owner released it (see mqtt_on_message) and nobody has claimed it yet.
+                if now - releasedAt < timedelta(seconds=Cfg["awayTimeout"]):
+                    logPrint(2, f'{devName} released by its owner {now - releasedAt} ago. Waiting before publishing not_home.')
+                    continue
+                # Grace period over and still unclaimed: publish not_home now.
+                logPrint(0, f'{devName} released and not claimed within {Cfg["awayTimeout"]}s ==> Away!')
+                devItem.pop("releasedAt", None)
+                devItem["state"] = "not_home"
+                timeToPublish = True
             # Did we already know that?
-            if devItem["state"] == "home":
+            elif devItem["state"] == "home":
                 logPrint(0, f'{devName} ==> Away! LastSeen: [{last_seen}]')
                 devItem["state"] = "not_home"
                 timeToPublish = True
             else:
-                timeToPublish = (now - last_published > timedelta(seconds=minPublishInterval*4))
+                # Republish away state every 3x interval (180s), well within
+                # the retained message expiry (4x interval, MessageExpiryInterval).
+                timeToPublish = (now - last_published > timedelta(seconds=minPublishInterval*3))
         else:
+            devItem.pop("releasedAt", None)  # We see it: no grace period needed
             # Was it away earlier?  ### TQ-TODO: This must be triggered faster?
             if devItem["state"] == "not_home":
                 logPrint(0, f'{devName} ==> Home LastPub:({last_published})')
@@ -298,18 +357,42 @@ def mqtt_on_message(client, userdata, msg):
     Handle messages received on subscriptions, which *should* only be
     messages published by other instances than this system.
     """
-    global Cfg
-    
+    global Cfg, HaRunningState
+
     if msg.topic == "homeassistant/status":
         HaRunningState = msg.payload.decode()
         if HaRunningState != "online":
             logPrint(0, f'HA instance is OFFLINE ({HaRunningState})')
+        elif msg.retain:
+            # A retained "online" is delivered on every (re)subscribe: that's
+            # HA's old status, not HA restarting. Don't force a publish here,
+            # we may not have scanned yet and would publish not_home.
+            logPrint(1, f'HA instance is online (retained status)')
         else:
-            logPrint(0, f'HA instance is BACK! ({HaRunningState})')
-            # We need to reInit?
-            #mqttInit()
+            # HA just (re)started: resend discovery configs and the states we
+            # own, as HA recommends, so it doesn't depend on retained messages.
+            logPrint(0, f'HA instance is BACK! ({HaRunningState}) Resending configs and states.')
+            publishDiscoveryConfigs()
+            asyncio.run(PublishDeviceAvailability(forcePublish = True))
         return
-    
+
+    # Another node's online/offline status (offline = its MQTT last will).
+    trackerPrefix = Cfg["BaseDevTrackTopic"] + "BleTracker/"
+    if msg.topic.startswith(trackerPrefix) and msg.topic.endswith("/state"):
+        node = msg.topic[len(trackerPrefix):-len("/state")]
+        nodeStatus = msg.payload.decode()
+        if node == SystemName or nodeStatus == "":
+            return
+        logPrint(1, f'Node [{node}] is {nodeStatus}')
+        if nodeStatus == "offline":
+            # Whatever it owned is now ownerless. The next publish round
+            # either takes ownership (if we see the device) or publishes not_home.
+            for devItem in Cfg["uuids"].values():
+                if devItem["presence"].get("location") == node:
+                    logPrint(0, f'Owner [{node}] went offline. Releasing ownership of [{devItem["myId"]}]')
+                    releaseOwner(devItem)
+        return
+
     deviceName = msg.topic.replace(Cfg["BaseDevTrackTopic"], "").replace("/presence", "")
     try:
         jsonData = json.loads(msg.payload.decode())
@@ -329,17 +412,37 @@ def mqtt_on_message(client, userdata, msg):
                 logPrint(2,f'Device-list: [{Cfg["uuids"]}]')
             else:
                 if jsonData["location"] is None:
-                    # Someone reported device away,
-                    # and we've got eyes on the device
-                    if devItem["state"] == "home":
+                    # Someone released the device. Record that, so we no
+                    # longer believe the old owner holds it.
+                    previousOwner = devItem["presence"].get("location")
+                    devItem["presence"] = jsonData
+                    now = datetime.now()
+                    if not seenRecently(devItem, now):
+                        if previousOwner is not None and previousOwner != SystemName:
+                            # An owner let go (e.g. it is restarting) and we don't
+                            # see the device. Give the other nodes, or the restarted
+                            # owner, awayTimeout to claim it before we publish not_home.
+                            devItem["releasedAt"] = now
+                    else:
+                        # We've got eyes on the device: claim it by publishing
+                        # /presence AND /state. The releasing node waits ~2s
+                        # before publishing not_home, and backs off if it sees
+                        # our /presence claim within that window.
+                        # (Check last_seen, not our "state": a node that isn't
+                        # the owner never updates its own state, so it may
+                        # still say not_home even though we see the device.)
+                        devItem["state"] = "home"
                         logPrint(0, f'\nBetter data: Update! {deviceName}:{devItem["state"]}, Json:{jsonData}, Our:{devItem["rssi"]}')
-                        asyncio.run(publishDeviceState(devItem, takeOwner = True))
+                        devItem["last_published"] = now
+                        asyncio.run(publishDevice(devItem, takeOwnerShip = True))
                 else:
                     if jsonData["location"] == devItem["presence"]["location"]:
                         logPrint(3, f'Old master for ({deviceName}): [{jsonData["location"]}]/RSSI: {jsonData["rssi"]}. Our: {devItem["rssi"]}')
                     else:
                         logPrint(0, f'NEW master for ({deviceName}): [{jsonData["location"]}]/RSSI: {jsonData["rssi"]}')
+                    jsonData["receivedAt"] = datetime.now()  # Our clock, see ownerSilentFor()
                     devItem["presence"] = jsonData
+                    devItem.pop("releasedAt", None)  # Claimed: no grace period running
 
     elif msg.topic == Cfg["BleTrackerSyncTopic"]:
         logPrint(0, f'Startup sync requested by: {jsonData["node"]}')
@@ -403,21 +506,44 @@ def mqtt_on_connect(client, userdata, flags, rc, properties):
 
     """
     global Cfg
-    if rc == 0:
+    if not rc.is_failure:
         logPrint(0, "Connected to MQTT Broker!")
+        MqttConnected.set()
         publishMqttDeviceConfig()
     else:
-        logPrint(0, f"Failed to connect, return code {rc}\n")
-        exit(1)
+        # Broker refused us (bad credentials, not authorized, ...).
+        # This runs in paho's network thread, where exit()/sys.exit() would
+        # only end that thread. os._exit() ends the whole process, with a
+        # non-zero code so systemd (Restart=on-failure) sees the failure.
+        logPrint(0, f"MQTT broker refused connection: {rc}. Shutting down.")
+        os._exit(1)
 
 
 
 
 def timeToTerminate():
     """
-    Before terminating on CTRL+C and similar
+    Clean up before exiting: called from the signal handler (SIGINT/SIGTERM)
+    and from atexit (e.g. the BLE scanner crashed). Runs only once.
+
+    For the devices we own, we only RELEASE ownership (/presence = null) and
+    leave /state alone. A node that sees the device claims it right away
+    (the "Better data" path in mqtt_on_message). Nodes that don't see it wait
+    awayTimeout before publishing not_home, which gives a restarting node time
+    to come back and reclaim it. Publishing not_home here made HA flicker
+    home -> not_home -> home on every restart.
     """
+    global ShutdownDone
+    if ShutdownDone:
+        return
+    ShutdownDone = True
+
+    if not MqttConnected.is_set():
+        # Never connected (bad config, --fixRetained, ...): nothing to clean up.
+        return
+
     logPrint(0,f'\nExiting. Cleaning up...DeviceCount: {len(Cfg["uuids"])}')
+    pending = []
     for devItem in Cfg["uuids"].values():
         devId = devItem["myId"]
         logPrint(4, f"\nPublishDebug: {json.dumps(devItem, indent=2, default=str)}\n")
@@ -425,20 +551,26 @@ def timeToTerminate():
         # Is the device managed by us?
         currentOwner = devItem["presence"]["location"]
         if currentOwner == SystemName :
-          deviceTopic = Cfg["BaseDevTrackTopic"] + devItem["myId"]
-          print(f'Publish - [{devId}] - Shutting Down')
-
-          #logPrint(1, f'Zero out retained value for: {deviceTopic + "/state"}')
-          #mqttClient.publish(deviceTopic + "/state", "", qos=1, retain=True)
-          #mqttClient.publish(deviceTopic + "/presence", "", qos=1, retain=True)
-
-          logPrint(1, f'Reset Topics for device: [{devId}]')
-          mqttClient.publish(deviceTopic + "/state", "not_home", qos=1, retain=True)
-          mqttClient.publish(deviceTopic + "/presence", '{ "location" : null }', qos=1, retain=True)
+            deviceTopic = Cfg["BaseDevTrackTopic"] + devItem["myId"]
+            logPrint(1, f'Releasing ownership of [{devId}]')
+            pending.append(mqttClient.publish(deviceTopic + "/presence", '{ "location" : null }', qos=1, retain=True, properties=MqttProps))
         else:
             logPrint(1, f'Skipping dev: [{devId}], Owner: {currentOwner}')
 
-    sys.exit(0)
+    # After the releases, so other nodes see those first. A clean disconnect
+    # suppresses our last will, so announce "offline" ourselves.
+    pending.append(mqttClient.publish(Cfg["BleTrackerTopic"], "offline", qos=1, retain=True))
+
+    # publish() only queues the message: wait until the broker has it,
+    # or the process may exit before it is sent.
+    for msgInfo in pending:
+        try:
+            msgInfo.wait_for_publish(timeout=2)
+        except Exception as e:
+            logPrint(0, f'Shutdown publish not delivered: {e}')
+    mqttClient.disconnect()
+    mqttClient.loop_stop()
+    logPrint(0, 'Cleanup done.')
 
 def handle_signal(signum, frame):
     """
@@ -464,6 +596,7 @@ def handle_signal(signum, frame):
         logPrint(0, f"\nReceived UNEXPECTED signal {signum}!")
 
     timeToTerminate()
+    sys.exit(0)
 
 def populateDevDict():
 
@@ -489,6 +622,59 @@ def onMqttFailure(client, userdata, flags, rc, properties):
     global mqttClient
     logPrint(0, f"MQTT Disconnection! Flags: [{flags}] Reason: [{rc}]")
 
+# System CA bundles, in the order they are tried when "ca_cert" isn't configured.
+CaBundleCandidates = [
+    "/etc/ssl/ca-bundle.pem",                 # openSUSE
+    "/etc/ssl/certs/ca-certificates.crt",     # Debian, Raspberry Pi OS, Ubuntu, Arch
+    "/etc/pki/tls/certs/ca-bundle.crt",       # Fedora, RHEL
+    "/etc/ssl/cert.pem",                      # Alpine
+]
+
+def createTlsContext() -> ssl.SSLContext:
+    """
+    TLS context that verifies the broker's certificate and host name.
+
+    CA certificates come from, in order:
+      1. "ca_cert" in the configuration file, if set (e.g. a private CA)
+      2. the first system CA bundle in CaBundleCandidates that exists
+      3. OpenSSL's built-in default locations
+    Exits if no CA certificates could be loaded at all.
+    """
+    sslCtx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # check_hostname + CERT_REQUIRED by default
+    sslCtx.minimum_version = ssl.TLSVersion.TLSv1_2
+    sslCtx.check_hostname = True
+    sslCtx.verify_mode = ssl.CERT_REQUIRED
+
+    candidates = list(CaBundleCandidates)
+    if Cfg["ca_cert"]:
+        if Path(Cfg["ca_cert"]).is_file():
+            candidates.insert(0, Cfg["ca_cert"])
+        else:
+            logPrint(0, f'Configured ca_cert [{Cfg["ca_cert"]}] not found, auto-detecting instead')
+
+    for caFile in candidates:
+        if not Path(caFile).is_file():
+            logPrint(3, f'CA bundle not found: {caFile}')
+            continue
+        try:
+            sslCtx.load_verify_locations(cafile=caFile)
+            logPrint(1, f'Using CA bundle: {caFile}')
+            return sslCtx
+        except (ssl.SSLError, OSError) as e:
+            logPrint(0, f'Unable to load CA bundle {caFile}: {e}')
+
+    # Certificates in a hashed directory (capath) are loaded lazily, so
+    # cert_store_stats() can't tell whether this works: check the paths instead.
+    defaults = ssl.get_default_verify_paths()
+    if (defaults.cafile and Path(defaults.cafile).is_file()) or \
+       (defaults.capath and Path(defaults.capath).is_dir()):
+        sslCtx.load_default_certs(ssl.Purpose.SERVER_AUTH)
+        logPrint(1, f'Using OpenSSL default CA locations: cafile={defaults.cafile} capath={defaults.capath}')
+        return sslCtx
+
+    logPrint(0, f'No CA certificates found (tried {candidates} and OpenSSL defaults). Set "ca_cert" in the configuration. Exiting.')
+    exit(1)
+
 def mqttInit():
 
     ### TQ-TODO: TLS
@@ -509,20 +695,25 @@ def mqttInit():
 
     if Cfg["mqtt_tls"] :
         logPrint(0, f'Enabling TLS')
-        sslCtx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        sslCtx.minimum_version = ssl.TLSVersion.TLSv1_2
-        sslCtx.check_hostname = True
-        sslCtx.verify_mode = ssl.CERT_REQUIRED
-        sslCtx.load_verify_locations(cafile=Cfg["ca_cert"], capath="/etc/ssl")
-        mqttClient.tls_set_context(sslCtx)
+        mqttClient.tls_set_context(createTlsContext())
 
     mqttClient.on_connect = mqtt_on_connect
     mqttClient.on_message = mqtt_on_message
     mqttClient.on_disconnect = onMqttFailure
     mqttClient.will_set( topic=Cfg["BleTrackerTopic"],payload="offline", qos=1, retain=True)
+    try:
+        # Raises on DNS failure, connection refused, TLS/certificate errors, ...
+        mqttClient.connect(Cfg["mqtt_host"], port=Cfg["mqtt_port"], keepalive=Cfg["mqtt_keepalive"], clean_start=mqtt.MQTT_CLEAN_START_FIRST_ONLY)
+    except Exception as e:
+        logPrint(0, f'Unable to connect to MQTT broker {Cfg["mqtt_host"]}:{Cfg["mqtt_port"]}: {e}. Shutting down.')
+        os._exit(1)
     mqttClient.loop_start()
-    mqttClient.connect(Cfg["mqtt_host"], port=Cfg["mqtt_port"], keepalive=Cfg["mqtt_keepalive"], clean_start=mqtt.MQTT_CLEAN_START_FIRST_ONLY)
-    sleep(2)
+
+    # Wait for the broker's CONNACK. A refusal exits from mqtt_on_connect;
+    # no answer at all ends up here.
+    if not MqttConnected.wait(timeout=Cfg["mqttConnectTimeout"]):
+        logPrint(0, f'No CONNACK from MQTT broker within {Cfg["mqttConnectTimeout"]}s. Shutting down.')
+        os._exit(1)
 
 
 
@@ -534,10 +725,24 @@ def publishMqttDeviceConfig():
 
     """
     global Cfg, mqttClient
-    ### TQ-TODO: Skip publish if it already exists?
+    publishDiscoveryConfigs()
+
+    for devItem in Cfg["uuids"].values():
+        deviceTopic = Cfg["BaseDevTrackTopic"] + devItem["myId"]
+        mqttClient.subscribe(deviceTopic + "/presence", options=mqtt.SubscribeOptions(qos=2,noLocal=True))
+        logPrint(1, f'Subscribing for Topic:', deviceTopic + "/presence")
+
+    logPrint(0, "Device Config Done")
+    publishNodeLevelTopics()
+
+def publishDiscoveryConfigs():
+    """
+    Publish the HA discovery /config topic for every monitored device.
+    Called on (re)connect, and when HA comes back online.
+    """
     for devUuid, devItem in Cfg["uuids"].items():
 
-        deviceTopic = Cfg["BaseDevTrackTopic"] + devItem["name"].replace(" ", "_")
+        deviceTopic = Cfg["BaseDevTrackTopic"] + devItem["myId"]
         mqttPayload = dict()
         mqttPayload["state_topic"] = deviceTopic + "/state"
         mqttPayload["json_attributes_topic"] = deviceTopic + "/presence"
@@ -551,17 +756,22 @@ def publishMqttDeviceConfig():
         logPrint(4, f'Device details:\n {json.dumps(mqttPayload,indent=2)}')
         mqttClient.publish(deviceTopic + "/config",json.dumps(mqttPayload), qos=1, retain=True)
 
-        mqttClient.subscribe(deviceTopic + "/presence", options=mqtt.SubscribeOptions(qos=2,noLocal=True))
-        mqttClient.subscribe(Cfg["BleTrackerSyncTopic"], options=mqtt.SubscribeOptions(qos=1,noLocal=True))
-        logPrint(1, f'Subscribing for Topics:', deviceTopic + "/presence", ", ", Cfg["BleTrackerSyncTopic"])
-
-        mqttClient.publish(Cfg["BleTrackerTopic"],"online", qos=1) ### TQ-TODO Add /config section for BLE trackers.
-        syncPayload = { "node": SystemName }
-        mqttClient.publish(Cfg["BleTrackerSyncTopic"],json.dumps(syncPayload), qos=1) ### TQ-TODO Add /config section for BLE trackers.
-
-    logPrint(0, "Device Config Done")
-
+def publishNodeLevelTopics():
+    """
+    Node-level subscriptions and announcements: once per node, not once per device.
+    """
+    mqttClient.subscribe(Cfg["BleTrackerSyncTopic"], options=mqtt.SubscribeOptions(qos=1,noLocal=True))
     mqttClient.subscribe("homeassistant/status", options=mqtt.SubscribeOptions(qos=2,noLocal=True))
+    # Other nodes' online/offline status, to release devices owned by a dead node.
+    mqttClient.subscribe(Cfg["BaseDevTrackTopic"] + "BleTracker/+/state", options=mqtt.SubscribeOptions(qos=1,noLocal=True))
+    logPrint(1, f'Subscribing for Topics:', Cfg["BleTrackerSyncTopic"], ", homeassistant/status, BleTracker/+/state")
+
+    # Retained, so it replaces a retained "offline" (our last will) from an
+    # earlier unclean exit. Other nodes act on "offline" (releaseOwner).
+    mqttClient.publish(Cfg["BleTrackerTopic"],"online", qos=1, retain=True) ### TQ-TODO Add /config section for BLE trackers.
+    # Ask the other nodes to publish what they know, now that we're subscribed.
+    syncPayload = { "node": SystemName }
+    mqttClient.publish(Cfg["BleTrackerSyncTopic"],json.dumps(syncPayload), qos=1)
 
 def resetRetainedMqtt():
     global Cfg
@@ -586,7 +796,7 @@ def createArgParser():
             description = "Scan for BLE iBeacons and publish to MQTT", epilog="")
 
     cli.add_argument('--version', "-V", action='version', version=F'%(prog)s {ScriptVersion}')
-    cli.add_argument('--port', "-p", type=int, help="Port", default=-1)
+    cli.add_argument('--port', "-p", type=int, help="MQTT broker port, overrides mqtt_port in the configuration file", default=-1)
     cli.add_argument("-f", "--file", required=True, help="configuration file")
     cli.add_argument('--fixRetained', action=argparse.BooleanOptionalAction)
     cli.add_argument('--showBeacons',"-S", action=argparse.BooleanOptionalAction)
@@ -659,7 +869,17 @@ def main(argv = None):
 
     Cfg = dict({ "log_level" : 0 }) | dict(readCfg)
 
-    validateConfiguration()
+    if validateConfiguration() != 0:
+        logPrint(0, f"Error: Invalid configuration in {args.file}. Exiting.")
+        exit(1)
+    if args.port > 0:
+        Cfg["mqtt_port"] = args.port
+    # The password can come from the environment, so the config file can be
+    # kept in git without it. systemd sets MQTT_PASS from the EnvironmentFile=
+    # in BleTracker.service (pass_env). If set, it overrides mqtt_pass in the config.
+    if os.environ.get("MQTT_PASS"):
+        Cfg["mqtt_pass"] = os.environ["MQTT_PASS"]
+        logPrint(1, "Using MQTT password from environment (MQTT_PASS)")
     Cfg["log_level"] += args.verbose - args.quiet
     logPrint(2, f"ArgsDebug: {args}")
 

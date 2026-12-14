@@ -208,3 +208,6 @@ marimo/_lsp/
 __marimo__/
 py3/**
 
+
+# MQTT password for systemd EnvironmentFile=, never commit
+pass_env*
